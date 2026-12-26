@@ -1,0 +1,22 @@
+groups:
+  - name: EmitterAlerts
+    rules:
+      - alert: ServiceDown
+        expr: up{job="emitter-app"} == 0
+        for: 10s
+        labels:
+          severity: critical
+          service_name: emitter-app
+        annotations:
+          description: "emitter-app is not responding."
+
+      - alert: HighErrorRate
+        expr: |
+          sum(rate(http_requests_total{job="emitter-app", status=~"5.."}[30s]))
+          / sum(rate(http_requests_total{job="emitter-app"}[30s])) > 0.2
+        for: 10s
+        labels:
+          severity: critical
+          service_name: emitter-app
+        annotations:
+          description: "More than 20% of requests to emitter-app are failing."

@@ -1,0 +1,61 @@
+version: '3.8'
+
+services:
+  emitter:
+    build: ./emitter
+    restart: "no"
+    ports:
+      - "3000:3000"
+    environment:
+      - DATABASE_URL=postgresql://postgres:password@postgres:5432/postgres
+      - UPSTREAM_URL=http://upstream:4000/data
+    tmpfs:
+      - /data:size=20m
+    deploy:
+      resources:
+        limits:
+          memory: 100M 
+    depends_on:
+      - postgres
+      - upstream
+
+  upstream:
+      build: ./upstream
+      ports:
+        - "4000:4000"
+
+  loadgen:
+      image: curlimages/curl:latest
+      entrypoint: ["/bin/sh", "-c"]
+      command: ["while true; do curl -s -o /dev/null --max-time 5 http://emitter:3000/work & sleep 0.2; done"]
+      depends_on:
+        - emitter
+
+  postgres:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: password
+      POSTGRES_DB: postgres
+    ports:
+      - "5432:5432"
+
+  prometheus:
+    image: prom/prometheus:latest
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml
+      - ./monitoring/alerts.yml:/etc/prometheus/alerts.yml
+    ports:
+      - "9090:9090"
+    depends_on:
+      - emitter
+
+  alertmanager:
+    image: prom/alertmanager:latest
+    volumes:
+      - ./monitoring/alertmanager.yml:/etc/alertmanager/alertmanager.yml
+    ports:
+      - "9093:9093"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+      
