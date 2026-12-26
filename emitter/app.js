@@ -49,7 +49,7 @@ app.get('/work', async (req, res) => {
         httpRequests.inc({ route: '/work', status: '200' });
         res.send('ok');
     } catch (err) {
-        console.error(`[${new Date().toISOString()}] /work failed: ${err.code || ''} ${err.message}`);
+        console.error(`[${new Date().toISOString()}] /work failed: ${err.stack}`);
         httpRequests.inc({ route: '/work', status: '500' });
         res.status(500).send('error');
     }
@@ -57,7 +57,6 @@ app.get('/work', async (req, res) => {
 
 // Fault 1: Memory OOM
 app.get('/fault/oom', (req, res) => {
-    console.log("Triggering Memory OOM fault...");
     setInterval(() => {
         memoryLeakArray.push(new Array(1024 * 1024).fill('memory_leak_chunk'));
     }, 50);
@@ -66,7 +65,6 @@ app.get('/fault/oom', (req, res) => {
 
 // Fault 2: DB pool exhaustion (connections taken, never returned)
 app.get('/fault/db-pool', (req, res) => {
-    console.log("Triggering DB Pool exhaustion...");
     for (let i = 0; i < 20; i++) {
         pool.connect().then(() => {
             activeDbConnections.inc();
@@ -75,6 +73,18 @@ app.get('/fault/db-pool', (req, res) => {
         });
     }
     res.send("DB Pool exhaustion initiated.");
+});
+
+// Fault 3: Disk full (fills the 20 MB /data volume)
+app.get('/fault/disk', (req, res) => {
+    try {
+        for (let i = 0; ; i++) {
+            fs.writeFileSync(`/data/fill-${i}.bin`, Buffer.alloc(1024 * 1024));
+        }
+    } catch (e) {
+        // disk is full now
+    }
+    res.send("Disk fault initiated.");
 });
 
 app.listen(3000, () => {
