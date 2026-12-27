@@ -7,27 +7,16 @@ services:
     environment:
       - DATABASE_URL=postgresql://postgres:password@postgres:5432/postgres
       - UPSTREAM_URL=http://upstream:4000/data
+      - NODE_OPTIONS=--max-old-space-size=60
     tmpfs:
       - /data:size=20m
     deploy:
       resources:
         limits:
-          memory: 100M 
+          memory: 100M
     depends_on:
       - postgres
       - upstream
-
-  upstream:
-      build: ./upstream
-      ports:
-        - "4000:4000"
-
-  loadgen:
-      image: curlimages/curl:latest
-      entrypoint: ["/bin/sh", "-c"]
-      command: ["while true; do curl -s -o /dev/null --max-time 5 http://emitter:3000/work & sleep 0.2; done"]
-      depends_on:
-        - emitter
 
   postgres:
     image: postgres:15-alpine
@@ -37,6 +26,18 @@ services:
       POSTGRES_DB: postgres
     ports:
       - "5432:5432"
+
+  upstream:
+    build: ./upstream
+    ports:
+      - "4000:4000"
+
+  loadgen:
+    image: curlimages/curl:latest
+    entrypoint: ["/bin/sh", "-c"]
+    command: ["while true; do curl -s -o /dev/null --max-time 5 http://emitter:3000/work & sleep 0.2; done"]
+    depends_on:
+      - emitter
 
   prometheus:
     image: prom/prometheus:latest
@@ -56,4 +57,3 @@ services:
       - "9093:9093"
     extra_hosts:
       - "host.docker.internal:host-gateway"
-      

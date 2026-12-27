@@ -12,8 +12,8 @@ class IncidentStart(BaseModel):
 @router.post("/bench/incident")
 def start_incident(body: IncidentStart):
     state.current_incident_id = body.incident_id
+    state.handled_incidents.discard(body.incident_id)
     return {"current_incident": body.incident_id}
-
 
 @router.get("/bench/status")
 def status():

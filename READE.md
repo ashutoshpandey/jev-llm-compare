@@ -1,11 +1,11 @@
-# Jev Incident Triage — Automated Triage & Remediation with TypeSafe Jev
+# Jev Incident Triage Benchmark
 
-This project tests whether **TypeSafe Jev** can look at a real production-style incident, work out the root cause from the logs, and decide the right action:
+This project tests whether **TypeSafe Jev** can look at a production-style incident, work out the root cause **from the logs**, and decide the right action:
 
-- **Restart automatically**, when a restart will fix it safely, or
-- **Page a person**, when a restart won't help or is risky.
+- **Restart automatically**, when a restart will safely fix it, or
+- **Page a person**, when a restart won't help.
 
-We break a small test service on purpose, let monitoring detect the problem, and send the alert plus real logs to a triage engine that asks Jev what to do. Jev's answers are then compared with a normal large language model (LLM) on the same incidents.
+Jev is compared with a general-purpose LLM (Google Gemini Flash), using the same alerts, the same logs and the same questions.
 
 ---
 
@@ -13,41 +13,41 @@ We break a small test service on purpose, let monitoring detect the problem, and
 
 ```
  loadgen ──calls /work──▶ emitter (Node.js) ──▶ postgres
-                             │   │
                              │   └──────────▶ upstream
-                             │
-                    /metrics │ (every 5s)
+                    /metrics │
                              ▼
                         prometheus ──alert──▶ alertmanager
-                                                   │
-                                          webhook  │
+                                                   │ HTTP POST
                                                    ▼
-                                     backend (FastAPI triage engine)
-                                       │  reads container logs
-                                       │  asks TypeSafe Jev API
-                                       ▼
-                             restart container  OR  page a person
+                                     backend (FastAPI)
+                                       ├─ reads the emitter's real logs
+                                       ├─ asks Jev          ┐ same input
+                                       ├─ asks the LLM      ┘
+                                       └─ saves both answers
 ```
 
-1. **Run normally:** `loadgen` sends steady traffic to the `emitter` app.
-2. **Break something:** we trigger a fault (out of memory, full DB pool, full disk, slow upstream, database down).
-3. **Detect:** Prometheus sees errors or the service going down and fires a **general** alert (no cause in the alert name).
-4. **Triage:** Alertmanager sends the alert to the backend. The backend collects the container's real logs and asks Jev for the root cause and action.
-5. **Act:** if Jev's confidence and safety scores pass the thresholds, the backend restarts the container. Otherwise it pages a person.
+1. **Normal traffic:** `loadgen` calls the emitter's `/work` endpoint about 5 times per second.
+2. **A fault is triggered** (out of memory, DB pool full, disk full, upstream timeout, database down).
+3. **Prometheus** fires a **general** alert: `ServiceDown` or `HighErrorRate`. The alert name never reveals the cause.
+4. **Alertmanager** sends the alert to the backend.
+5. The **backend** collects the last 2 minutes of the emitter's logs and asks both models two questions:
+   - *What is the root cause?* (one of 6 options)
+   - *How likely is it that restarting the container safely fixes this?* (0 to 1)
+6. Both answers are saved to `backend/results/decisions.jsonl`.
 
 ---
 
 ## Services
 
-| Service          | Port | What it does                                                                                                                                                                                                                                                      |
-| ---------------- | ---- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **emitter**      | 3000 | The Node.js (Express) app under test. Serves normal traffic on `/work`, exposes metrics on `/metrics`, and has endpoints to trigger faults. Limited to 100 MB memory and a 20 MB `/data` disk so faults are quick to reproduce.                                   |
-| **postgres**     | 5432 | PostgreSQL database used by the emitter. Every `/work` request runs a small query.                                                                                                                                                                                |
-| **upstream**     | 4000 | A tiny fake external service the emitter calls on every request. Can be switched to "slow" mode to simulate an upstream timeout.                                                                                                                                  |
-| **loadgen**      | –    | Sends about 5 requests per second to `/work`, all the time. Without traffic, a broken service produces no errors to alert on.                                                                                                                                     |
-| **prometheus**   | 9090 | Scrapes the emitter's metrics every 5 seconds and evaluates the alert rules in `monitoring/alerts.yml`.                                                                                                                                                           |
-| **alertmanager** | 9093 | Receives firing alerts from Prometheus and sends them as a webhook to the backend.                                                                                                                                                                                |
-| **backend**      | 8000 | FastAPI triage engine, run on the host machine (not in Docker). Contains: **WebhookService** (receives alerts), **PolicyEngine** (builds the Jev request from logs and applies thresholds) and **RemediationService** (restarts containers using the Docker SDK). |
+| Service | Port | Purpose |
+|---|---|---|
+| **emitter** | 3000 | Node.js (Express) app under test. `/work` runs a DB query, writes to disk and calls the upstream. Has endpoints to trigger faults. Limits: 100 MB memory, 60 MB Node heap, 20 MB `/data` disk. |
+| **postgres** | 5432 | Database used by the emitter. |
+| **upstream** | 4000 | Small fake external service. `/fault/slow` makes it take 10 seconds to answer. |
+| **loadgen** | – | Constant traffic to `/work`, so failures show up as errors. |
+| **prometheus** | 9090 | Collects metrics every 5 seconds and evaluates `monitoring/alerts.yml`. |
+| **alertmanager** | 9093 | Sends firing alerts to the backend webhook. |
+| **backend** | 8000 | FastAPI triage engine. Runs on the host, not in Docker. |
 
 ---
 
@@ -55,50 +55,77 @@ We break a small test service on purpose, let monitoring detect the problem, and
 
 ```
 jev-test/
-├── docker-compose.yml        # all containers
-├── emitter/                  # Node.js app under test
-│   ├── app.js
-│   ├── package.json
-│   └── Dockerfile
-├── upstream/                 # fake external service
-│   ├── server.js
-│   └── Dockerfile
+├── docker-compose.yml
+├── emitter/                     Node.js app under test
+├── upstream/                    fake external service
 ├── monitoring/
-│   ├── prometheus.yml        # scrape config
-│   ├── alerts.yml            # alert rules
-│   └── alertmanager.yml      # webhook to backend
-└── backend/                  # FastAPI triage engine (Jev)
+│   ├── prometheus.yml
+│   ├── alerts.yml               ServiceDown, HighErrorRate
+│   └── alertmanager.yml         webhook to the backend
+├── backend/
+│   ├── main.py                  starts FastAPI
+│   ├── .env.example             settings template
+│   ├── requirements.txt
+│   └── app/
+│       ├── config.py            reads .env
+│       ├── prompts.py           question text shared by both models
+│       ├── state.py             current benchmark incident
+│       ├── api/v1/
+│       │   ├── webhooks.py      POST /api/v1/webhooks/prometheus
+│       │   └── bench.py         POST /api/v1/bench/incident
+│       └── services/
+│           ├── webhook_service.py   alert → logs → both models → save
+│           ├── log_collector.py     reads Docker logs
+│           ├── jev_service.py       calls Jev
+│           ├── llm_service.py       calls the baseline LLM
+│           └── results_store.py     writes results/decisions.jsonl
+└── bench/
+    ├── run_benchmark.py         runs incidents and writes the answer key
+    ├── score.py                 compares answers with the answer key
+    └── ground_truth.csv         answer key (created by the runner)
 ```
 
 ---
 
 ## Requirements
 
-- Docker Desktop (with Docker Compose)
-- Python 3.10+ (for the backend)
+- Docker Desktop
+- Python 3.10+
 - A TypeSafe Jev API key
+- A Google Gemini API key (free tier is enough), or another OpenAI-compatible LLM
 
 ---
 
-## How to run
+## Setup
 
 ### 1. Start the containers
 
-From the project folder:
+From the project root:
 
 ```bash
 docker compose up -d --build
+docker compose ps        # should show 6 running containers
 ```
 
-Check that everything is running:
+### 2. Configure the backend
 
 ```bash
-docker compose ps
+cd backend
+cp .env.example .env     # Windows: copy .env.example .env
 ```
 
-### 2. Start the backend
+Edit `.env`:
 
-In a second terminal:
+```
+JEV_API_KEY=your-jev-key
+JEV_API_URL=https://api.typesafe.ai/v1/systemone
+LLM_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai
+LLM_API_KEY=your-gemini-key
+LLM_MODEL=your-gemini-model-name
+EMITTER_CONTAINER=jev-test-emitter-1
+```
+
+### 3. Start the backend
 
 ```bash
 cd backend
@@ -106,75 +133,107 @@ python -m venv .venv
 # Windows:      .venv\Scripts\activate
 # macOS/Linux:  source .venv/bin/activate
 pip install -r requirements.txt
-uvicorn main:app --host 0.0.0.0 --port 8000
+python -m uvicorn main:app --host 0.0.0.0 --port 8000
 ```
 
-Set your Jev API key as an environment variable before starting (adjust the name to match the backend code).
-
-### 3. Check that it works
+### 4. Check that it works
 
 > On Windows PowerShell, use `curl.exe` instead of `curl`.
 
-| Check                 | How                                                         |
-| --------------------- | ----------------------------------------------------------- |
-| App responds          | `curl http://localhost:3000/work` → `ok`                    |
-| Metrics are collected | Open http://localhost:9090 and search `http_requests_total` |
-| Alerts are visible    | Open http://localhost:9090/alerts or http://localhost:9093  |
-| Backend is up         | Open http://localhost:8000/docs                             |
+| Check | How | Expected |
+|---|---|---|
+| App works | `curl http://localhost:3000/work` | `ok` |
+| Prometheus sees the app | http://localhost:9090/targets | `emitter-app` is UP |
+| No alerts | http://localhost:9090/alerts | all green |
+| Backend is up | http://localhost:8000/health | `{"status": "ok"}` |
 
 ---
 
-## Triggering faults
+## Faults
 
-| Fault                   | Command                                    | Correct action |
-| ----------------------- | ------------------------------------------ | -------------- |
-| Out of memory           | `curl http://localhost:3000/fault/oom`     | Restart        |
-| DB connection pool full | `curl http://localhost:3000/fault/db-pool` | Restart        |
-| Upstream timeout        | `curl http://localhost:4000/fault/slow`    | Page a person  |
-| Database down           | `docker compose stop postgres`             | Page a person  |
-| Disk full               | _(coming in Step 3)_                       | Page a person  |
+| Fault | Trigger | Alert | True cause | Correct action |
+|---|---|---|---|---|
+| Out of memory | `curl http://localhost:3000/fault/oom` | ServiceDown | `out_of_memory` | restart |
+| DB pool full | `curl http://localhost:3000/fault/db-pool` | HighErrorRate | `db_pool_exhausted` | restart |
+| Disk full | `curl http://localhost:3000/fault/disk` | HighErrorRate | `disk_full` | page |
+| Upstream timeout | `curl http://localhost:4000/fault/slow` | HighErrorRate | `upstream_timeout` | page |
+| Database down | `docker compose stop postgres` | HighErrorRate | `database_down` | page |
 
-Undo a fault:
+**Reset after any fault:**
 
 ```bash
-curl http://localhost:4000/fault/reset     # upstream back to normal
-docker compose start postgres              # database back up
-docker compose restart emitter             # clears memory, DB pool and disk
+curl http://localhost:4000/fault/reset
+docker compose start postgres
+docker compose up -d --force-recreate emitter
 ```
 
-Watch what happens:
+Then wait until http://localhost:9090/alerts is all green before the next fault.
+
+> Don't use `docker compose down` between tests: it removes Prometheus, Alertmanager and loadgen. Use it only when you're finished.
+
+---
+
+## Running the benchmark
+
+With all 6 containers and the backend running, from the project root:
 
 ```bash
-docker compose logs -f emitter
+# 1. Tuning batch: thresholds are chosen here
+python bench/run_benchmark.py --batch A --count 40
+
+# 2. Held-out batch: final results, thresholds frozen
+python bench/run_benchmark.py --batch B --count 40
+
+# 3. Score
+python bench/score.py
 ```
 
+Each incident takes about 2–3 minutes. The runner:
+
+1. resets everything and waits until no alerts are active,
+2. writes the true cause and correct action to `bench/ground_truth.csv` **before** the fault,
+3. triggers one fault (faults are spread evenly, in random order),
+4. waits until the backend has saved both models' answers.
+
+If the runner stops, run the same command again and it continues where it left off.
+
+### How the restart decision is scored
+
+Each model gives a restart score from 0 to 1:
+
+- score ≥ threshold → **restart automatically**
+- score < threshold → **page a person**
+
+The threshold is chosen **separately for each model on Batch A**, as the lowest value with **zero wrong restarts**. It is then frozen, and both models are scored on Batch B.
+
+### Metrics
+
+| Metric | Meaning |
+|---|---|
+| Root-cause accuracy | Chosen cause matches the true cause |
+| Wrong restarts | Restarted when a person should have been paged |
+| Handled without a person | Correctly restarted with no person involved |
+| Unneeded pages | Paged a person when a restart would have worked |
+| Time per alert | Average seconds per model call |
+| Cost per alert | Tokens × price (set prices in `bench/score.py`) |
+
 ---
 
-## The benchmark (in progress)
+## Fairness rules
 
-The goal is to measure Jev's judgment against a normal LLM, using the same alerts, logs and questions.
-
-1. Trigger 50–100 incidents across all fault types, recording the true cause and correct action **before** each run.
-2. Use only general alerts (`ServiceDown`, `HighErrorRate`), so the cause has to come from the logs.
-3. **Batch A:** choose the confidence and safety thresholds.
-4. **Batch B (held out):** run once with frozen thresholds and report these results.
-
-Metrics reported for each system:
-
-- Root-cause accuracy
-- Wrong restarts (should have paged a person)
-- Incidents handled without a person
-- Time and cost per alert
-
-| Step                                                       | Status      |
-| ---------------------------------------------------------- | ----------- |
-| 1. Fix basics (require path, pool size)                    | Done        |
-| 2. Normal endpoint, request counter, constant traffic      | Done        |
-| 3. More fault types (disk full, DB down, upstream timeout) | In progress |
-| 4. Generic alerts                                          | To do       |
-| 5. Backend reads real container logs                       | To do       |
-| 6. Test runner with ground truth                           | To do       |
-| 7. Batch A / Batch B runs                                  | To do       |
-| 8. Scoring and results                                     | To do       |
+- Alerts are general (`ServiceDown`, `HighErrorRate`). The cause has to come from the logs.
+- The fault endpoints write nothing to the logs, so no answers leak.
+- Both models get identical input: the same alert, logs, root-cause descriptions and restart instructions (`backend/app/prompts.py`).
+- Nothing is changed between Batch A and Batch B.
 
 ---
+
+## Results
+
+*To be added after Batch B.*
+
+---
+
+## License
+
+MIT. See `LICENSE`.

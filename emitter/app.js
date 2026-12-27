@@ -29,6 +29,9 @@ const pool = new Pool({
     max: 10,
     connectionTimeoutMillis: 2000
 });
+pool.on('error', (err) => {
+    console.error(`[${new Date().toISOString()}] Database client error: ${err.stack}`);
+});
 
 let memoryLeakArray = [];
 
